@@ -1,7 +1,8 @@
 import { parse } from "jsonc-parser";
 import { z } from "zod";
 import { mkdir, writeFile } from "fs/promises";
-import { dirname } from "path";
+import { dirname, join, parse as parsePath, resolve } from "path";
+import { homedir } from "os";
 import type { Config } from "./schema";
 import { ConfigSchema } from "./schema";
 
@@ -129,6 +130,15 @@ export function parseConfig(jsonc: string): ReturnType<typeof ConfigSchema.safeP
   }
 }
 
+function parseConfigObject(jsonc: string): { success: true; data: any } | { success: false; error: z.ZodError } {
+  try {
+    const parsed = parse(jsonc);
+    return { success: true, data: interpolateEnvVars(parsed) };
+  } catch (error) {
+    return { success: false, error: zodError(`Failed to parse JSONC: ${error instanceof Error ? error.message : String(error)}`) };
+  }
+}
+
 /**
  * Load config from file path
  * @param filePath - Path to config file
@@ -151,4 +161,149 @@ export async function loadConfig(filePath: string): Promise<ReturnType<typeof Co
       ]),
     } as any;
   }
+}
+
+export type LoadLayeredConfigResult =
+  | { success: true; data: Config; sources: string[] }
+  | { success: false; error: z.ZodError; sources: string[] };
+
+const TOOLBOX_CONFIG_FILENAMES = [
+  "toolbox.jsonc",
+  "toolbox.json",
+  "opencode-toolbox.jsonc",
+  "opencode-toolbox.json",
+];
+
+async function fileExists(filePath: string): Promise<boolean> {
+  return Bun.file(filePath).exists();
+}
+
+function unique(paths: string[]): string[] {
+  return [...new Set(paths)];
+}
+
+function splitExplicitConfigPaths(value: string): string[] {
+  return value
+    .split(process.platform === "win32" ? ";" : ":")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function ancestors(startDir: string): string[] {
+  const resolved = resolve(startDir);
+  const root = parsePath(resolved).root;
+  const result: string[] = [];
+  let current = resolved;
+
+  while (true) {
+    result.push(current);
+    if (current === root) break;
+    current = dirname(current);
+  }
+
+  return result.reverse();
+}
+
+/**
+ * Discover toolbox config layers using the same broad model as OpenCode config:
+ * global config first, then directory-scoped configs from the filesystem root
+ * down to the current project/agent directory. Later layers override earlier
+ * layers by MCP server name and settings key.
+ */
+export async function discoverConfigPaths(options: {
+  startDir?: string;
+  homeDir?: string;
+  explicitConfigPath?: string;
+} = {}): Promise<string[]> {
+  if (options.explicitConfigPath) {
+    return unique(splitExplicitConfigPaths(options.explicitConfigPath).map((item) => resolve(item)));
+  }
+
+  const home = options.homeDir ?? homedir();
+  const startDir = options.startDir ?? process.cwd();
+  const candidates: string[] = [join(home, ".config", "opencode", "toolbox.jsonc")];
+
+  for (const dir of ancestors(startDir)) {
+    for (const filename of TOOLBOX_CONFIG_FILENAMES) {
+      candidates.push(join(dir, filename));
+      candidates.push(join(dir, ".opencode", filename));
+    }
+  }
+
+  const existing: string[] = [];
+  for (const candidate of unique(candidates)) {
+    if (await fileExists(candidate)) existing.push(candidate);
+  }
+
+  return existing;
+}
+
+function mergeConfigObjects(base: any, override: any): any {
+  return {
+    $schema: override.$schema ?? base.$schema,
+    mcp: {
+      ...base.mcp,
+      ...override.mcp,
+    },
+    settings: {
+      ...base.settings,
+      ...override.settings,
+      connection: {
+        ...base.settings?.connection,
+        ...override.settings?.connection,
+      },
+    },
+  };
+}
+
+function zodError(message: string): z.ZodError {
+  return new z.ZodError([
+    {
+      code: z.ZodIssueCode.custom,
+      message,
+      path: [],
+    },
+  ]);
+}
+
+/**
+ * Load and merge multiple toolbox config layers. Use discoverConfigPaths() to
+ * get OpenCode-style sources, then validate each source and the final merged
+ * config. Later sources override earlier sources.
+ */
+export async function loadLayeredConfig(paths: string[]): Promise<LoadLayeredConfigResult> {
+  if (paths.length === 0) {
+    return { success: false, error: zodError("No toolbox config files found"), sources: [] };
+  }
+
+  let merged: any | undefined;
+  const sources: string[] = [];
+
+  for (const path of paths) {
+    let content: string;
+    try {
+      content = await Bun.file(path).text();
+    } catch (error) {
+      return {
+        success: false,
+        error: zodError(`Failed to read config file: ${error instanceof Error ? error.message : String(error)}`),
+        sources: [...sources, path],
+      };
+    }
+
+    const result = parseConfigObject(content);
+    if (!result.success) {
+      return { success: false, error: result.error, sources: [...sources, path] };
+    }
+
+    sources.push(path);
+    merged = merged ? mergeConfigObjects(merged, result.data) : result.data;
+  }
+
+  const finalResult = ConfigSchema.safeParse(merged);
+  if (!finalResult.success) {
+    return { success: false, error: finalResult.error, sources };
+  }
+
+  return { success: true, data: finalResult.data, sources };
 }

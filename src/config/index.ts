@@ -1,2 +1,10 @@
 export * from "./schema";
-export { parseConfig, loadConfig, getSchemaUrl, generateDefaultConfig, createDefaultConfigIfMissing } from "./loader";
+export {
+  parseConfig,
+  loadConfig,
+  loadLayeredConfig,
+  discoverConfigPaths,
+  getSchemaUrl,
+  generateDefaultConfig,
+  createDefaultConfigIfMissing,
+} from "./loader";

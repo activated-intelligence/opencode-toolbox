@@ -1,7 +1,14 @@
 import { test, expect } from "bun:test";
-import { parseConfig, getSchemaUrl, generateDefaultConfig, createDefaultConfigIfMissing } from "../../src/config";
+import {
+  parseConfig,
+  getSchemaUrl,
+  generateDefaultConfig,
+  createDefaultConfigIfMissing,
+  discoverConfigPaths,
+  loadLayeredConfig,
+} from "../../src/config";
 import type { Config } from "../../src/config";
-import { unlink } from "fs/promises";
+import { mkdir, rm, unlink } from "fs/promises";
 
 test("valid config loads correctly", () => {
   const jsonc = `{
@@ -321,4 +328,78 @@ test("server with invalid type gives helpful error", () => {
     const errorMessages = result.error.issues.map(i => i.message).join("; ");
     expect(errorMessages).toContain("type");
   }
+});
+
+test("discoverConfigPaths loads global then directory-scoped toolbox configs", async () => {
+  const root = `/tmp/toolbox-layer-test-${Date.now()}`;
+  const home = `${root}/home`;
+  const project = `${root}/work/project`;
+
+  try {
+    await mkdir(`${home}/.config/opencode`, { recursive: true });
+    await mkdir(`${project}/.opencode`, { recursive: true });
+    await Bun.write(`${home}/.config/opencode/toolbox.jsonc`, '{"mcp":{"global":{"type":"local","command":["global"]}}}');
+    await Bun.write(`${project}/.opencode/toolbox.jsonc`, '{"mcp":{"local":{"type":"local","command":["local"]}}}');
+
+    const paths = await discoverConfigPaths({ startDir: project, homeDir: home });
+
+    expect(paths).toEqual([
+      `${home}/.config/opencode/toolbox.jsonc`,
+      `${project}/.opencode/toolbox.jsonc`,
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadLayeredConfig merges MCP servers and lets local settings override global", async () => {
+  const root = `/tmp/toolbox-merge-test-${Date.now()}`;
+  const globalPath = `${root}/global.jsonc`;
+  const localPath = `${root}/local.jsonc`;
+
+  try {
+    await mkdir(root, { recursive: true });
+    await Bun.write(globalPath, JSON.stringify({
+      mcp: {
+        common: { type: "local", command: ["common"] },
+        replace: { type: "local", command: ["old"] },
+      },
+      settings: {
+        defaultLimit: 5,
+        initMode: "eager",
+        connection: { connectTimeout: 1000, requestTimeout: 2000 },
+      },
+    }));
+    await Bun.write(localPath, JSON.stringify({
+      mcp: {
+        replace: { type: "local", command: ["new"] },
+        agent: { type: "remote", url: "https://example.com/mcp" },
+      },
+      settings: {
+        defaultLimit: 7,
+        connection: { requestTimeout: 3000 },
+      },
+    }));
+
+    const result = await loadLayeredConfig([globalPath, localPath]);
+    expect(result.success).toBe(true);
+
+    if (result.success) {
+      expect(Object.keys(result.data.mcp).sort()).toEqual(["agent", "common", "replace"]);
+      expect((result.data.mcp.replace as any).command).toEqual(["new"]);
+      expect(result.data.settings?.defaultLimit).toBe(7);
+      expect(result.data.settings?.initMode).toBe("eager");
+      expect(result.data.settings?.connection?.connectTimeout).toBe(1000);
+      expect(result.data.settings?.connection?.requestTimeout).toBe(3000);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("discoverConfigPaths respects explicit path lists", async () => {
+  const separator = process.platform === "win32" ? ";" : ":";
+  const paths = await discoverConfigPaths({ explicitConfigPath: `/tmp/a.jsonc${separator}/tmp/b.jsonc` });
+
+  expect(paths).toEqual(["/tmp/a.jsonc", "/tmp/b.jsonc"]);
 });

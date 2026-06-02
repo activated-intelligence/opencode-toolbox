@@ -166,7 +166,7 @@ describe("RemoteMCPClient", () => {
 
       await client.connect();
 
-      expect(capturedUrl?.href).toBe("https://example.com/mcp");
+      expect((capturedUrl as URL | null)?.href).toBe("https://example.com/mcp");
       expect(capturedHeaders?.Authorization).toBe("Bearer token123");
     });
 

@@ -1,7 +1,8 @@
 import type { Plugin, PluginInput } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
 import { appendFile, mkdir, writeFile, readFile } from "fs/promises";
-import { loadConfig, createDefaultConfigIfMissing } from "./config";
+import { homedir } from "os";
+import { createDefaultConfigIfMissing, discoverConfigPaths, loadLayeredConfig } from "./config";
 import type { ConnectionConfig } from "./config";
 import { MCPManager } from "./mcp-client";
 import { BM25Index, searchWithRegex, MAX_REGEX_LENGTH } from "./search";
@@ -9,14 +10,15 @@ import type { CatalogTool, SearchResult } from "./catalog";
 import { globalProfiler } from "./profiler";
 
 /** Package version for schema URL - read at build time */
-const PACKAGE_VERSION = "0.8.0";
+const PACKAGE_VERSION = "0.10.4";
 
-const DEFAULT_CONFIG_PATH = `${process.env.HOME}/.config/opencode/toolbox.jsonc`;
-const LOG_FILE_PATH = `${process.env.HOME}/.local/share/opencode/toolbox.log`;
-const LOG_DIR = `${process.env.HOME}/.local/share/opencode`;
+const HOME_DIR = homedir();
+const DEFAULT_CONFIG_PATH = `${HOME_DIR}/.config/opencode/toolbox.jsonc`;
+const LOG_FILE_PATH = `${HOME_DIR}/.local/share/opencode/toolbox.log`;
+const LOG_DIR = `${HOME_DIR}/.local/share/opencode`;
 
 // Slash command paths
-const COMMAND_DIR = `${process.env.HOME}/.config/opencode/command`;
+const COMMAND_DIR = `${HOME_DIR}/.config/opencode/command`;
 const COMMAND_FILE_PATH = `${COMMAND_DIR}/toolbox-status.md`;
 const COMMAND_CONTENT = `---
 description: Check toolbox plugin status and server health
@@ -336,18 +338,24 @@ export const ToolboxPlugin: Plugin = async (ctx: PluginInput) => {
   const pluginLoadStart = performance.now();
   const { client } = ctx;
 
-  // Load configuration
-  const configPath = process.env.OPENCODE_TOOLBOX_CONFIG || DEFAULT_CONFIG_PATH;
+  // Load configuration. OPENCODE_TOOLBOX_CONFIG can point to one file or a
+  // path-list. Without it, toolbox mirrors OpenCode's compositional model:
+  // global config first, then directory-scoped config files through cwd.
+  let configPaths = await discoverConfigPaths({
+    startDir: ctx.directory ?? process.cwd(),
+    explicitConfigPath: process.env.OPENCODE_TOOLBOX_CONFIG,
+  });
 
   // Auto-create config if missing (non-blocking, fire and forget in test env)
-  if (!isTestEnv) {
-    const created = await createDefaultConfigIfMissing(configPath, PACKAGE_VERSION);
+  if (!isTestEnv && configPaths.length === 0 && !process.env.OPENCODE_TOOLBOX_CONFIG) {
+    const created = await createDefaultConfigIfMissing(DEFAULT_CONFIG_PATH, PACKAGE_VERSION);
     if (created) {
-      log("info", `Created default config file at ${configPath}`);
+      log("info", `Created default config file at ${DEFAULT_CONFIG_PATH}`);
     }
+    configPaths = await discoverConfigPaths({ startDir: ctx.directory ?? process.cwd() });
   }
 
-  const configResult = await loadConfig(configPath);
+  const configResult = await loadLayeredConfig(configPaths);
 
   if (!configResult.success) {
     // Format Zod errors with path information for better debugging
@@ -355,7 +363,8 @@ export const ToolboxPlugin: Plugin = async (ctx: PluginInput) => {
       const path = issue.path.length > 0 ? `at "${issue.path.join(".")}"` : "";
       return `${issue.message} ${path}`.trim();
     }).join("; ");
-    const errorMsg = `Failed to load config from ${configPath}: ${formattedErrors}`;
+    const sourceLabel = configResult.sources.length > 0 ? configResult.sources.join(", ") : "(no config files)";
+    const errorMsg = `Failed to load config from ${sourceLabel}: ${formattedErrors}`;
     // Log to file only - don't block
     log("error", errorMsg);
     // Return empty hooks if config fails - plugin disabled
@@ -363,6 +372,7 @@ export const ToolboxPlugin: Plugin = async (ctx: PluginInput) => {
   }
 
   const config = configResult.data;
+  const effectiveConfigPath = configResult.sources[configResult.sources.length - 1] ?? null;
   const initMode = config.settings?.initMode || "eager";
   const connectionConfig: ConnectionConfig = {
     connectTimeout: config.settings?.connection?.connectTimeout || 5000,
@@ -387,7 +397,8 @@ export const ToolboxPlugin: Plugin = async (ctx: PluginInput) => {
   const serverNames = Object.keys(config.mcp);
   const pluginLoadDuration = performance.now() - pluginLoadStart;
   log("info", `Toolbox plugin loaded successfully`, {
-    configPath,
+    configPath: effectiveConfigPath,
+    configPaths: configResult.sources,
     logPath: LOG_FILE_PATH,
     serverCount: serverNames.length,
     servers: serverNames,
@@ -778,7 +789,8 @@ export const ToolboxPlugin: Plugin = async (ctx: PluginInput) => {
               initState: mcpManager.getInitState(),
               initMode,
               initDurationMs: initDuration ? Math.round(initDuration) : null,
-              configPath,
+              configPath: effectiveConfigPath,
+              configPaths: configResult.sources,
               uptime: process.uptime(),
               searches: searchCount,
               executions: executionCount,

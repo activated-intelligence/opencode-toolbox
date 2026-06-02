@@ -77,8 +77,29 @@ Create `~/.config/opencode/toolbox.jsonc`:
 
 ### Environment Variables
 
-- `OPENCODE_TOOLBOX_CONFIG`: Path to config file (default: `~/.config/opencode/toolbox.jsonc`)
+- `OPENCODE_TOOLBOX_CONFIG`: Path to config file, or a path-list of config files (`:` on macOS/Linux, `;` on Windows). When set, only these explicit files are loaded.
 - Environment variable interpolation: Use `{env:VAR_NAME}` in config values
+
+### Compositional Config Loading
+
+When `OPENCODE_TOOLBOX_CONFIG` is not set, Toolbox mirrors OpenCode's layered
+configuration style:
+
+1. Load global config from `~/.config/opencode/toolbox.jsonc`.
+2. Walk from the filesystem root to the current working directory.
+3. Load any directory-scoped Toolbox configs found along the way:
+   - `toolbox.jsonc`
+   - `toolbox.json`
+   - `opencode-toolbox.jsonc`
+   - `opencode-toolbox.json`
+   - `.opencode/toolbox.jsonc`
+   - `.opencode/toolbox.json`
+   - `.opencode/opencode-toolbox.jsonc`
+   - `.opencode/opencode-toolbox.json`
+
+Later files override earlier files by MCP server name and settings key. This
+allows a global Toolbox catalog plus per-project or per-agent additions without
+loading every episodic MCP directly into every OpenCode request.
 
 ## Usage
 
